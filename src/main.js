@@ -107,9 +107,23 @@ function emailConfirmationPage(){
  document.querySelector('#email-code-form').onsubmit=async e=>{e.preventDefault();const b=e.submitter;b.disabled=true;error.textContent='';try{await emailConfirmation.verify(email,userId,new FormData(e.target).get('code').trim());toast('邮箱确认成功');await boot();}catch(err){error.textContent=errorText(err);}finally{if(b.isConnected)b.disabled=false;}};
 }
 
-async function load({canApply=()=>true,signal}={}){
+async function load({canApply=()=>true,signal,devicesOnly=false}={}){
  const request=q=>signal?q.abortSignal(signal):q;
- const lists=await Promise.all(['lv_devices','lv_entitlements','lv_messages','lv_campaigns',...(admin?['lv_audit']:[])].map(table=>table==='lv_devices'&&admin?loadAdminDevices((name,args)=>request(api.rpc(name,args))):request(api.from(table).select(table==='lv_devices'?'id,device_hash,owner_id,label,blocked,app_version,last_seen,created_at':'*').order('created_at',{ascending:false}).limit(1000))));
+ const readTable=table=>table==='lv_devices'&&admin
+   ?loadAdminDevices((name,args)=>request(api.rpc(name,args)))
+   :request(api.from(table).select(table==='lv_devices'?'id,device_hash,owner_id,label,blocked,app_version,last_seen,created_at':'*').order('created_at',{ascending:false}).limit(1000));
+ if(devicesOnly){
+   const [freshDevices,freshEntitlements,freshCampaigns,freshClaims]=await Promise.all(
+     ['lv_devices','lv_entitlements','lv_campaigns','lv_campaign_claims'].map(readTable));
+   for(const result of [freshDevices,freshEntitlements,freshCampaigns])if(result.error)throw result.error;
+   if(freshClaims.error&&!['PGRST205','42P01'].includes(freshClaims.error.code))throw freshClaims.error;
+   if(!canApply())return false;
+   campaigns=freshCampaigns.data;
+   campaignClaims=freshClaims.data||[];
+   applyDevices(freshDevices,[...freshEntitlements.data,...campaignGrants(campaigns,campaignClaims)]);
+   return true;
+ }
+ const lists=await Promise.all(['lv_devices','lv_entitlements','lv_messages','lv_campaigns',...(admin?['lv_audit']:[])].map(readTable));
  const messageResult=lists[2];
  const messageUnavailable=!admin&&Boolean(messageResult.error)&&
    (messageResult.status===0||messageResult.status===433||messageResult.status>=500);
@@ -124,19 +138,22 @@ async function load({canApply=()=>true,signal}={}){
  if(pushList?.error&&!['PGRST205','42P01'].includes(pushList.error.code))throw pushList.error;
  // Commit a complete snapshot only while the initiating view/session is still current.
  if(!canApply())return false;
- [devices,entitlements,messages,campaigns,audit]=lists.map(r=>r.data);audit ||= [];
+ [,,messages,campaigns,audit]=lists.map(r=>r.data);audit ||= [];
  memberMessagesUnavailable=messageUnavailable;
  messages ??= [];
- deviceCleanupReady=admin&&lists[0].cleanupReady===true;
- if(!deviceCleanupReady&&['inactive_week','cleanup_eligible'].includes(deviceFilter))deviceFilter='all';
  campaignReady=campaignData.every(r=>!r.error);campaignClaims=campaignData[0]?.data||[];campaignCodes=campaignData[1]?.data||[];
  pushJobs=pushList?.data||[];
- entitlements.push(...campaignGrants(campaigns,campaignClaims));
- devices=devices.map(d=>({...d,campaign_titles:entitlements.filter(g=>g.device_id===d.id&&g.campaign_id).map(g=>g.campaign_title)}));
- selected=new Set([...selected].filter(id=>devices.some(d=>d.id===id)));
+ applyDevices(lists[0],[...lists[1].data,...campaignGrants(campaigns,campaignClaims)]);
  messageReady=ready;
  sponsorReady=extra.every(r=>!r.error);[sponsorOrders,feedbackItems]=extra.map(r=>r.data||[]);
  return true;
+}
+function applyDevices(result,grants){
+ deviceCleanupReady=admin&&result.cleanupReady===true;
+ if(!deviceCleanupReady&&['inactive_week','cleanup_eligible'].includes(deviceFilter))deviceFilter='all';
+ entitlements=grants;
+ devices=result.data.map(d=>({...d,campaign_titles:entitlements.filter(g=>g.device_id===d.id&&g.campaign_id).map(g=>g.campaign_title)}));
+ selected=new Set([...selected].filter(id=>devices.some(d=>d.id===id)));
 }
 function canAutoRefresh(){
  return workspaceReady&&!bootFlight&&!document.querySelector('dialog[open]')&&
@@ -154,7 +171,7 @@ async function refreshWorkspace(){
  if(role.data!==admin){await boot();return;}
  if(admin){const ready=await api.rpc('lv_admin_session_ready').abortSignal(signal);if(ready.error)throw ready.error;if(!canApply())return;if(!ready.data){emailConfirmationPage();return;}}
  if(admin&&section==='security'){await refreshSecurity();return;}
- if(!await load({canApply,signal}))return;
+ if(!await load({canApply,signal,devicesOnly:currentSection==='devices'}))return;
  if(admin&&section==='users'){await refreshAccounts({quiet:true});return;}
  if(admin&&section==='devices'){
    // Keep search input, focus, sorting, page and cross-page selection in place.
